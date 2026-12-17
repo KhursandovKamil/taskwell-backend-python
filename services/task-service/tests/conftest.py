@@ -27,14 +27,19 @@ def alembic_config() -> Config:
 
 
 @pytest.fixture(scope="session")
-def database_url(alembic_config: Config) -> Iterator[str]:
+def postgres_container() -> Iterator[PostgresContainer]:
     with PostgresContainer("postgres:18-alpine", driver="asyncpg") as postgres:
-        url = postgres.get_connection_url()
+        yield postgres
 
-        alembic_config.set_main_option("sqlalchemy.url", url)
-        command.upgrade(alembic_config, "head")
 
-        yield url
+@pytest.fixture(scope="session")
+def database_url(postgres_container: PostgresContainer, alembic_config: Config) -> str:
+    url = postgres_container.get_connection_url()
+
+    alembic_config.set_main_option("sqlalchemy.url", url)
+    command.upgrade(alembic_config, "head")
+
+    return url
 
 
 @pytest.fixture

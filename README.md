@@ -62,6 +62,20 @@ or uv, with PostgreSQL already running:
 uv run --env-file .env alembic --config services/task-service/alembic.ini upgrade head
 ```
 
+## Load the seed data
+
+`tools/feed_tasks.sql` fills the database with 500 realistic tasks and their checklists. It never runs automatically.
+
+**Warning:** the script first deletes everything in `task_db`, including tasks created by hand.
+
+With PostgreSQL running and the migrations applied, run it from the repository root:
+
+```bash
+docker compose exec -T postgres psql -U task_service -d task_db -v ON_ERROR_STOP=1 < tools/feed_tasks.sql
+```
+
+You can run it again at any time. Each run leaves exactly 500 tasks, with IDs starting from 1. If a run fails, the previous data stays in place.
+
 ## Run the tests
 
 Docker must be running. The tests start their own temporary PostgreSQL container and never use `task_db`.
