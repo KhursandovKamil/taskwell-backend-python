@@ -58,7 +58,10 @@ class ChecklistItemResponse(EntitySchema):
     is_checked: bool
 
 
-class TaskResponse(EntitySchema):
+class TaskSummaryResponse(EntitySchema):
     description: str
     status: TaskStatus
+
+
+class TaskResponse(TaskSummaryResponse):
     checklist_items: list[ChecklistItemResponse]

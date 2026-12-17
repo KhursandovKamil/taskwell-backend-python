@@ -1,11 +1,18 @@
 import logging
+from collections.abc import Sequence
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from common.pagination import Page
 from task_service.exceptions import TaskNotFoundError
 from task_service.models import ChecklistItem, Task, TaskStatus
 from task_service.repositories.task import TaskRepository
-from task_service.schemas.task import ChangeTaskStatusRequest, CreateTaskRequest, TaskResponse
+from task_service.schemas.task import (
+    ChangeTaskStatusRequest,
+    CreateTaskRequest,
+    TaskResponse,
+    TaskSummaryResponse,
+)
 
 log = logging.getLogger(__name__)
 
@@ -40,6 +47,24 @@ class TaskService:
 
         async with self._session.begin():
             return TaskResponse.model_validate(await self._get_entity(task_id))
+
+    async def find_page(
+        self, status: TaskStatus | None, page: int, size: int
+    ) -> Page[TaskSummaryResponse]:
+        log.debug("Finding tasks: status=%s page=%s size=%s", status, page, size)
+
+        offset = page * size
+
+        async with self._session.begin():
+            total = await self._repository.count(status)
+            tasks: Sequence[Task] = []
+
+            if offset < total:
+                tasks = await self._repository.list_page(status, offset=offset, limit=size)
+
+            items = [TaskSummaryResponse.model_validate(task) for task in tasks]
+
+        return Page(items=items, total=total, page=page, size=size)
 
     async def change_status(self, task_id: int, request: ChangeTaskStatusRequest) -> TaskResponse:
         async with self._session.begin():

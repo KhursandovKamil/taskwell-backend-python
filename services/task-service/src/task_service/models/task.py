@@ -1,6 +1,6 @@
 from enum import StrEnum
 
-from sqlalchemy import Enum, String
+from sqlalchemy import Enum, Index, String
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from common.models import BaseEntity
@@ -23,6 +23,7 @@ def enum_values(enum: type[StrEnum]) -> list[str]:
 
 class Task(BaseEntity):
     __tablename__ = "tasks"
+    __table_args__ = (Index("ix_tasks_status_inserted_on_id", "status", "inserted_on", "id"),)
 
     description: Mapped[str] = mapped_column(String(DESCRIPTION_MAX_LENGTH))
     status: Mapped[TaskStatus] = mapped_column(

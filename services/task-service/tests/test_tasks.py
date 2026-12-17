@@ -12,6 +12,7 @@ UNSAVEABLE_ITEM_NAME = "This item cannot be saved"
 UNKNOWN_TASK_ID = 2**63 - 1
 STATUSES = ["new", "in_progress", "done", "deleted"]
 LOCK_WAIT_TIMEOUT_SECONDS = 10
+MAX_PAGE_SIZE = 200
 
 
 def task_body(**overrides: object) -> dict[str, object]:
@@ -51,6 +52,18 @@ async def delete_task(client: AsyncClient, task_id: int) -> None:
 
     assert response.status_code == 204
     assert response.content == b""
+
+
+async def list_tasks(client: AsyncClient, **params: str | int) -> dict[str, Any]:
+    response = await client.get("/tasks", params=params)
+
+    assert response.status_code == 200
+
+    return response.json()
+
+
+def task_ids(page: dict[str, Any]) -> list[int]:
+    return [task["id"] for task in page["items"]]
 
 
 def updated_on(entity: dict[str, Any]) -> datetime:
@@ -115,6 +128,12 @@ async def competing_connection(database_url: str) -> AsyncIterator[AsyncConnecti
         yield connection
 
     await engine.dispose()
+
+
+@pytest.fixture
+async def no_other_tasks(competing_connection: AsyncConnection) -> None:
+    await competing_connection.execute(text("TRUNCATE checklist_items, tasks"))
+    await competing_connection.commit()
 
 
 @pytest.fixture
@@ -626,9 +645,195 @@ async def test_patch_that_waited_is_updated_later_than_the_write_it_waited_for(
     assert updated_on(task["checklist_items"][0]) > competing_updated_on
 
 
+@pytest.mark.usefixtures("no_other_tasks")
+async def test_list_returns_a_page_of_tasks_without_checklist_items(client: AsyncClient) -> None:
+    created = await create_task(client, checklist_items=item_bodies(2))
+    expected_item = {key: value for key, value in created.items() if key != "checklist_items"}
+
+    response = await client.get("/tasks")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "items": [expected_item],
+        "total": 1,
+        "page": 0,
+        "size": MAX_PAGE_SIZE,
+    }
+
+
+@pytest.mark.usefixtures("no_other_tasks")
+async def test_list_is_empty_when_there_are_no_tasks(client: AsyncClient) -> None:
+    page = await list_tasks(client)
+
+    assert page == {"items": [], "total": 0, "page": 0, "size": MAX_PAGE_SIZE}
+
+
+@pytest.mark.usefixtures("no_other_tasks")
+async def test_list_leaves_out_only_deleted_tasks_by_default(client: AsyncClient) -> None:
+    ids = {status: (await create_task(client))["id"] for status in STATUSES}
+
+    for status, task_id in ids.items():
+        await change_status(client, task_id, status)
+
+    page = await list_tasks(client)
+
+    assert task_ids(page) == [ids["done"], ids["in_progress"], ids["new"]]
+    assert page["total"] == 3
+
+
+@pytest.mark.usefixtures("no_other_tasks")
+@pytest.mark.parametrize("status", STATUSES)
+async def test_list_filters_by_one_status(client: AsyncClient, status: str) -> None:
+    matching_ids: list[int] = []
+
+    for task_status in [*STATUSES, *STATUSES]:
+        task = await create_task(client)
+
+        await change_status(client, task["id"], task_status)
+
+        if task_status == status:
+            matching_ids.append(task["id"])
+
+    page = await list_tasks(client, status=status)
+
+    assert task_ids(page) == matching_ids[::-1]
+    assert {task["status"] for task in page["items"]} == {status}
+    assert page["total"] == 2
+
+
+@pytest.mark.usefixtures("no_other_tasks")
+@pytest.mark.parametrize("filters", [{}, {"status": "new"}], ids=["default", "filtered"])
+async def test_list_sorts_by_newest_creation_time_and_then_by_highest_id(
+    client: AsyncClient, competing_connection: AsyncConnection, filters: dict[str, str]
+) -> None:
+    ids = [(await create_task(client))["id"] for _ in range(5)]
+    newest_id, *tied_ids, oldest_id = ids
+    set_inserted_on = text("UPDATE tasks SET inserted_on = :inserted_on WHERE id = :task_id")
+    tied_time = datetime(2026, 5, 1, tzinfo=UTC)
+    times = {
+        newest_id: tied_time + timedelta(microseconds=1),
+        **dict.fromkeys(tied_ids, tied_time),
+        oldest_id: tied_time - timedelta(microseconds=1),
+    }
+
+    for task_id, inserted_on in times.items():
+        await competing_connection.execute(
+            set_inserted_on, {"task_id": task_id, "inserted_on": inserted_on}
+        )
+
+    await competing_connection.commit()
+
+    expected_ids = [newest_id, *reversed(tied_ids), oldest_id]
+    single_task_pages = [
+        await list_tasks(client, page=number, size=1, **filters) for number in range(len(ids))
+    ]
+
+    assert task_ids(await list_tasks(client, **filters)) == expected_ids
+    assert [task_id for page in single_task_pages for task_id in task_ids(page)] == expected_ids
+
+
+@pytest.mark.usefixtures("no_other_tasks")
+async def test_list_splits_matching_tasks_into_pages(client: AsyncClient) -> None:
+    ids = [(await create_task(client, status="done"))["id"] for _ in range(5)]
+
+    await create_task(client)
+
+    pages = [await list_tasks(client, status="done", page=number, size=2) for number in range(4)]
+
+    assert [task_ids(page) for page in pages] == [[ids[4], ids[3]], [ids[2], ids[1]], [ids[0]], []]
+    assert [(page["total"], page["page"], page["size"]) for page in pages] == [
+        (5, number, 2) for number in range(4)
+    ]
+
+
+@pytest.mark.usefixtures("no_other_tasks")
+@pytest.mark.parametrize("number", [1, 2**31, 2**63])
+async def test_list_page_past_the_end_is_empty_and_keeps_the_total(
+    client: AsyncClient, number: int
+) -> None:
+    await create_task(client)
+
+    page = await list_tasks(client, page=number)
+
+    assert page == {"items": [], "total": 1, "page": number, "size": MAX_PAGE_SIZE}
+
+
+@pytest.mark.usefixtures("no_other_tasks")
+async def test_list_returns_up_to_200_tasks_by_default(
+    client: AsyncClient, competing_connection: AsyncConnection
+) -> None:
+    await competing_connection.execute(
+        text(
+            "INSERT INTO tasks (name, description) "
+            "SELECT 'Plan the trip', 'Book everything' FROM generate_series(1, :count)"
+        ),
+        {"count": MAX_PAGE_SIZE + 1},
+    )
+    await competing_connection.commit()
+
+    default_page = await list_tasks(client)
+
+    assert len(default_page["items"]) == MAX_PAGE_SIZE
+    assert default_page["total"] == MAX_PAGE_SIZE + 1
+    assert await list_tasks(client, size=MAX_PAGE_SIZE) == default_page
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("status", "archived"),
+        ("status", "NEW"),
+        ("status", ""),
+        ("status", "new,done"),
+        ("page", "-1"),
+        ("page", "first"),
+        ("size", "0"),
+        ("size", "201"),
+        ("size", "-1"),
+        ("size", "all"),
+    ],
+)
+async def test_list_rejects_an_invalid_parameter(
+    client: AsyncClient, field: str, value: str
+) -> None:
+    response = await client.get("/tasks", params={field: value})
+
+    assert_invalid_fields(response, field)
+
+
+async def test_list_does_not_read_checklist_items(
+    client: AsyncClient, competing_connection: AsyncConnection
+) -> None:
+    created = await create_task(client, checklist_items=item_bodies(2))
+
+    await competing_connection.execute(text("LOCK TABLE checklist_items IN ACCESS EXCLUSIVE MODE"))
+
+    async with asyncio.timeout(LOCK_WAIT_TIMEOUT_SECONDS):
+        page = await list_tasks(client)
+
+    assert created["id"] in task_ids(page)
+
+
+async def test_list_runs_the_same_number_of_queries_for_any_number_of_tasks(
+    client: AsyncClient, executed_queries: list[str]
+) -> None:
+    for _ in range(3):
+        await create_task(client, checklist_items=item_bodies(2))
+
+    executed_queries.clear()
+    await list_tasks(client, size=1)
+    small_page_query_count = len(executed_queries)
+
+    executed_queries.clear()
+    await list_tasks(client, size=3)
+
+    assert len(executed_queries) == small_page_query_count > 0
+
+
 async def test_openapi_describes_the_task_problem_responses(client: AsyncClient) -> None:
     paths = (await client.get("/openapi.json")).json()["paths"]
     create_responses = paths["/tasks"]["post"]["responses"]
+    list_responses = paths["/tasks"]["get"]["responses"]
     task_responses = [
         paths["/tasks/{task_id}"]["get"]["responses"],
         paths["/tasks/{task_id}"]["delete"]["responses"],
@@ -637,6 +842,7 @@ async def test_openapi_describes_the_task_problem_responses(client: AsyncClient)
 
     for problem in (
         create_responses["422"],
+        list_responses["422"],
         *(responses[status] for responses in task_responses for status in ("404", "422")),
     ):
         assert list(problem["content"]) == ["application/problem+json"]

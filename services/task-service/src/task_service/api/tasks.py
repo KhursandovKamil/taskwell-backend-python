@@ -2,11 +2,18 @@ import logging
 from http import HTTPStatus
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Path
+from fastapi import APIRouter, Path, Query
 
 from common.errors import PROBLEM_OPENAPI_CONTENT, VALIDATION_PROBLEM_OPENAPI_CONTENT
+from common.pagination import MAX_PAGE_SIZE, Page
 from task_service.api.deps import TaskServiceDep
-from task_service.schemas.task import ChangeTaskStatusRequest, CreateTaskRequest, TaskResponse
+from task_service.models import TaskStatus
+from task_service.schemas.task import (
+    ChangeTaskStatusRequest,
+    CreateTaskRequest,
+    TaskResponse,
+    TaskSummaryResponse,
+)
 
 MAX_TASK_ID = 2**63 - 1
 INVALID_INPUT_RESPONSE: dict[int | str, dict[str, Any]] = {
@@ -27,6 +34,8 @@ log = logging.getLogger(__name__)
 router = APIRouter(prefix="/tasks", tags=["tasks"], responses=INVALID_INPUT_RESPONSE)
 
 TaskId = Annotated[int, Path(gt=0, le=MAX_TASK_ID)]
+PageNumber = Annotated[int, Query(ge=0)]
+PageSize = Annotated[int, Query(gt=0, le=MAX_PAGE_SIZE)]
 
 
 @router.post("", status_code=HTTPStatus.CREATED)
@@ -34,6 +43,18 @@ async def create_task(request: CreateTaskRequest, service: TaskServiceDep) -> Ta
     log.info("Creating task")
 
     return await service.create(request)
+
+
+@router.get("")
+async def list_tasks(
+    service: TaskServiceDep,
+    status: TaskStatus | None = None,
+    page: PageNumber = 0,
+    size: PageSize = MAX_PAGE_SIZE,
+) -> Page[TaskSummaryResponse]:
+    log.debug("Listing tasks: status=%s page=%s size=%s", status, page, size)
+
+    return await service.find_page(status, page, size)
 
 
 @router.get("/{task_id}", responses=TASK_NOT_FOUND_RESPONSE)
