@@ -1,0 +1,45 @@
+x-task-service: &task-service
+  build:
+    context: .
+    dockerfile: services/task-service/Dockerfile
+  environment:
+    DATABASE_URL: postgresql+asyncpg://task_service:${TASK_DB_PASSWORD:?set TASK_DB_PASSWORD}@postgres:5432/task_db
+
+services:
+  postgres:
+    image: postgres:18-alpine
+    container_name: taskwell_v2
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      TASK_DB_PASSWORD: ${TASK_DB_PASSWORD:?set TASK_DB_PASSWORD}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql
+      - ./postgres/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+      interval: 2s
+      retries: 30
+
+  task-migrate:
+    <<: *task-service
+    command: ["alembic", "upgrade", "head"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  task-service:
+    <<: *task-service
+    ports:
+      - "8000:8000"
+    depends_on:
+      task-migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready')"]
+      interval: 5s
+      retries: 10
+
+volumes:
+  postgres-data:
