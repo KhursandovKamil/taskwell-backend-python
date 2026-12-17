@@ -1,6 +1,6 @@
 # Task service
 
-Status: ready-for-agent
+Status: Implemented
 
 Terms in this spec follow `GLOSSARY.md`. Decisions recorded in `docs/adr/` apply:
 
@@ -268,6 +268,7 @@ One Docker Compose command starts everything, and the API can also run directly 
 
 ## Further Notes
 
+- All six tickets in `issues/` are implemented.
 - Host port 5432 must be free before Compose starts. If another PostgreSQL is using it, the developer stops it first.
 - The API in Docker and the API run locally both use port 8000, so only one can run at a time.
 - The seed script deletes everything in `task_db`, including tasks created by hand. The README must say so.
