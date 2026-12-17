@@ -242,10 +242,16 @@ version = "0.1.0"
 source = { editable = "common" }
 dependencies = [
     { name = "fastapi" },
+    { name = "pydantic" },
+    { name = "sqlalchemy" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "fastapi", specifier = ">=0.168.2" }]
+requires-dist = [
+    { name = "fastapi", specifier = ">=0.168.2" },
+    { name = "pydantic", specifier = ">=2.14.4" },
+    { name = "sqlalchemy", specifier = ">=2.1.10" },
+]
 
 [[package]]
 name = "docker"

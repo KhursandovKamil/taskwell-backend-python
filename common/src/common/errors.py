@@ -8,17 +8,35 @@ from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException
 
 PROBLEM_MEDIA_TYPE = "application/problem+json"
+PROBLEM_PROPERTIES = {
+    "type": {"type": "string"},
+    "title": {"type": "string"},
+    "status": {"type": "integer"},
+    "detail": {"type": "string"},
+}
+VALIDATION_ERRORS_PROPERTY = {
+    "type": "array",
+    "items": {
+        "type": "object",
+        "properties": {"field": {"type": "string"}, "message": {"type": "string"}},
+        "required": ["field", "message"],
+    },
+}
 PROBLEM_OPENAPI_CONTENT = {
     PROBLEM_MEDIA_TYPE: {
         "schema": {
             "type": "object",
-            "properties": {
-                "type": {"type": "string"},
-                "title": {"type": "string"},
-                "status": {"type": "integer"},
-                "detail": {"type": "string"},
-            },
-            "required": ["type", "title", "status", "detail"],
+            "properties": PROBLEM_PROPERTIES,
+            "required": [*PROBLEM_PROPERTIES],
+        }
+    }
+}
+VALIDATION_PROBLEM_OPENAPI_CONTENT = {
+    PROBLEM_MEDIA_TYPE: {
+        "schema": {
+            "type": "object",
+            "properties": {**PROBLEM_PROPERTIES, "errors": VALIDATION_ERRORS_PROPERTY},
+            "required": [*PROBLEM_PROPERTIES, "errors"],
         }
     }
 }

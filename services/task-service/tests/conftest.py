@@ -22,13 +22,17 @@ class SettingsWithoutEnvFile(Settings):
 
 
 @pytest.fixture(scope="session")
-def database_url() -> Iterator[str]:
+def alembic_config() -> Config:
+    return Config(SERVICE_ROOT / "alembic.ini")
+
+
+@pytest.fixture(scope="session")
+def database_url(alembic_config: Config) -> Iterator[str]:
     with PostgresContainer("postgres:18-alpine", driver="asyncpg") as postgres:
         url = postgres.get_connection_url()
-        config = Config(SERVICE_ROOT / "alembic.ini")
 
-        config.set_main_option("sqlalchemy.url", url)
-        command.upgrade(config, "head")
+        alembic_config.set_main_option("sqlalchemy.url", url)
+        command.upgrade(alembic_config, "head")
 
         yield url
 
