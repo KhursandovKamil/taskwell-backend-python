@@ -8,6 +8,7 @@ from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException
 
 PROBLEM_MEDIA_TYPE = "application/problem+json"
+VALIDATION_FAILED_DETAIL = "Validation failed"
 PROBLEM_PROPERTIES = {
     "type": {"type": "string"},
     "title": {"type": "string"},
@@ -56,6 +57,14 @@ class ConflictError(DomainError):
     status = HTTPStatus.CONFLICT
 
 
+class InvalidInputError(DomainError):
+    status = HTTPStatus.UNPROCESSABLE_ENTITY
+
+    def __init__(self, messages_by_field: Mapping[str, str]) -> None:
+        super().__init__(VALIDATION_FAILED_DETAIL)
+        self.messages_by_field = messages_by_field
+
+
 class ServiceUnavailableError(DomainError):
     status = HTTPStatus.SERVICE_UNAVAILABLE
 
@@ -85,6 +94,16 @@ async def handle_domain_error(request: Request, error: Exception) -> JSONRespons
     return problem_response(error.status, str(error))
 
 
+async def handle_invalid_input(request: Request, error: Exception) -> JSONResponse:
+    assert isinstance(error, InvalidInputError)
+
+    errors = [
+        {"field": field, "message": message} for field, message in error.messages_by_field.items()
+    ]
+
+    return problem_response(error.status, str(error), errors=errors)
+
+
 def _field_name(error_type: str, location: Sequence[str | int]) -> str:
     source, *path = location
     is_malformed_json = error_type == "json_invalid" and all(isinstance(part, int) for part in path)
@@ -103,7 +122,9 @@ async def handle_validation_error(request: Request, error: Exception) -> JSONRes
         for item in error.errors()
     ]
 
-    return problem_response(HTTPStatus.UNPROCESSABLE_ENTITY, "Validation failed", errors=errors)
+    return problem_response(
+        HTTPStatus.UNPROCESSABLE_ENTITY, VALIDATION_FAILED_DETAIL, errors=errors
+    )
 
 
 async def handle_http_error(request: Request, error: Exception) -> JSONResponse:
@@ -120,6 +141,7 @@ async def handle_unexpected_error(request: Request, error: Exception) -> JSONRes
 
 def register_exception_handlers(app: FastAPI) -> None:
     app.add_exception_handler(DomainError, handle_domain_error)
+    app.add_exception_handler(InvalidInputError, handle_invalid_input)
     app.add_exception_handler(RequestValidationError, handle_validation_error)
     app.add_exception_handler(HTTPException, handle_http_error)
     app.add_exception_handler(Exception, handle_unexpected_error)

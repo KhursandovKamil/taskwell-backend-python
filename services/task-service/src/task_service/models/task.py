@@ -17,6 +17,9 @@ class TaskStatus(StrEnum):
     DELETED = "deleted"
 
 
+LOCKED_STATUSES = frozenset({TaskStatus.DONE, TaskStatus.DELETED})
+
+
 def enum_values(enum: type[StrEnum]) -> list[str]:
     return [member.value for member in enum]
 
@@ -38,5 +41,9 @@ class Task(BaseEntity):
         server_default=TaskStatus.NEW.value,
     )
     checklist_items: Mapped[list[ChecklistItem]] = relationship(
-        order_by=ChecklistItem.id, lazy="raise"
+        order_by=ChecklistItem.id, lazy="raise", cascade="all, delete-orphan"
     )
+
+    @property
+    def is_locked(self) -> bool:
+        return self.status in LOCKED_STATUSES

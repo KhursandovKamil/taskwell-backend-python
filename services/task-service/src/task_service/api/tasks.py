@@ -13,6 +13,7 @@ from task_service.schemas.task import (
     CreateTaskRequest,
     TaskResponse,
     TaskSummaryResponse,
+    UpdateTaskRequest,
 )
 
 MAX_TASK_ID = 2**63 - 1
@@ -25,6 +26,12 @@ INVALID_INPUT_RESPONSE: dict[int | str, dict[str, Any]] = {
 TASK_NOT_FOUND_RESPONSE: dict[int | str, dict[str, Any]] = {
     HTTPStatus.NOT_FOUND: {
         "description": "Task not found",
+        "content": PROBLEM_OPENAPI_CONTENT,
+    }
+}
+TASK_LOCKED_RESPONSE: dict[int | str, dict[str, Any]] = {
+    HTTPStatus.CONFLICT: {
+        "description": "Task is done or deleted",
         "content": PROBLEM_OPENAPI_CONTENT,
     }
 }
@@ -62,6 +69,15 @@ async def get_task(task_id: TaskId, service: TaskServiceDep) -> TaskResponse:
     log.debug("Fetching task %s", task_id)
 
     return await service.find_by_id(task_id)
+
+
+@router.put("/{task_id}", responses={**TASK_NOT_FOUND_RESPONSE, **TASK_LOCKED_RESPONSE})
+async def update_task(
+    task_id: TaskId, request: UpdateTaskRequest, service: TaskServiceDep
+) -> TaskResponse:
+    log.info("Updating task %s", task_id)
+
+    return await service.update(task_id, request)
 
 
 @router.patch("/{task_id}/status", responses=TASK_NOT_FOUND_RESPONSE)

@@ -1,10 +1,11 @@
 import logging
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from common.errors import InvalidInputError
 from common.pagination import Page
-from task_service.exceptions import TaskNotFoundError
+from task_service.exceptions import TaskLockedError, TaskNotFoundError
 from task_service.models import ChecklistItem, Task, TaskStatus
 from task_service.repositories.task import TaskRepository
 from task_service.schemas.task import (
@@ -12,9 +13,34 @@ from task_service.schemas.task import (
     CreateTaskRequest,
     TaskResponse,
     TaskSummaryResponse,
+    UpdateChecklistItemRequest,
+    UpdateTaskRequest,
 )
 
 log = logging.getLogger(__name__)
+
+
+def _check_item_ids(
+    requested_items: Sequence[UpdateChecklistItemRequest], existing_ids: Collection[int]
+) -> None:
+    messages_by_field: dict[str, str] = {}
+    seen_ids: set[int] = set()
+
+    for index, item in enumerate(requested_items):
+        if item.id is None:
+            continue
+
+        field = f"checklist_items.{index}.id"
+
+        if item.id not in existing_ids:
+            messages_by_field[field] = "Checklist item does not belong to this task"
+        elif item.id in seen_ids:
+            messages_by_field[field] = "Checklist item appears more than once"
+
+        seen_ids.add(item.id)
+
+    if messages_by_field:
+        raise InvalidInputError(messages_by_field)
 
 
 class TaskService:
@@ -66,6 +92,27 @@ class TaskService:
 
         return Page(items=items, total=total, page=page, size=size)
 
+    async def update(self, task_id: int, request: UpdateTaskRequest) -> TaskResponse:
+        async with self._session.begin():
+            task = await self._get_entity(task_id, for_update=True)
+
+            if task.is_locked:
+                raise TaskLockedError(task_id, task.status)
+
+            task.name = request.name
+            task.description = request.description
+
+            if "checklist_items" in request.model_fields_set:
+                self._replace_checklist(task, request.checklist_items)
+
+            self._set_status(task, request.status)
+            await self._session.flush()
+            response = TaskResponse.model_validate(task)
+
+        log.info("Updated task %s", task_id)
+
+        return response
+
     async def change_status(self, task_id: int, request: ChangeTaskStatusRequest) -> TaskResponse:
         async with self._session.begin():
             task = await self._get_entity(task_id, for_update=True)
@@ -88,6 +135,33 @@ class TaskService:
             self._set_status(task, TaskStatus.DELETED)
 
         log.info("Deleted task %s", task_id)
+
+    def _replace_checklist(
+        self, task: Task, requested_items: Sequence[UpdateChecklistItemRequest]
+    ) -> None:
+        existing_items = {item.id: item for item in task.checklist_items}
+        kept_ids = {item.id for item in requested_items}
+        added_items: list[ChecklistItem] = []
+
+        _check_item_ids(requested_items, existing_items.keys())
+
+        for requested in requested_items:
+            if requested.id is None:
+                added_items.append(
+                    ChecklistItem(name=requested.name, is_checked=requested.is_checked)
+                )
+                continue
+
+            item = existing_items[requested.id]
+
+            item.name = requested.name
+
+            if "is_checked" in requested.model_fields_set:
+                item.is_checked = requested.is_checked
+
+        kept_items = [item for item in task.checklist_items if item.id in kept_ids]
+
+        task.checklist_items = [*kept_items, *added_items]
 
     def _set_status(self, task: Task, status: TaskStatus) -> None:
         task.status = status

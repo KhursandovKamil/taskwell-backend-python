@@ -50,6 +50,28 @@ class CreateTaskRequest(Schema):
     )
 
 
+class UpdateChecklistItemRequest(Schema):
+    id: int | None = Field(
+        default=None, description="An existing item of this task; leave it out to add an item"
+    )
+    name: Name
+    is_checked: bool = Field(
+        default_factory=lambda: False,
+        description="If left out, an existing item keeps its current value",
+    )
+
+
+class UpdateTaskRequest(Schema):
+    name: Name
+    description: Description
+    status: TaskStatus
+    checklist_items: list[UpdateChecklistItemRequest] = Field(
+        default_factory=list[UpdateChecklistItemRequest],
+        max_length=CHECKLIST_MAX_ITEMS,
+        description="The complete new checklist; if left out, the checklist is not changed",
+    )
+
+
 class ChangeTaskStatusRequest(Schema):
     status: TaskStatus
 

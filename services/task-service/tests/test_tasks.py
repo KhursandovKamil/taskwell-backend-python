@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, create_async_engine
 
 UNSAVEABLE_ITEM_NAME = "This item cannot be saved"
 UNKNOWN_TASK_ID = 2**63 - 1
+UNKNOWN_ITEM_ID = 2**63 - 1
 STATUSES = ["new", "in_progress", "done", "deleted"]
 LOCK_WAIT_TIMEOUT_SECONDS = 10
 MAX_PAGE_SIZE = 200
@@ -41,6 +42,18 @@ async def get_task(client: AsyncClient, task_id: int) -> dict[str, Any]:
 
 async def change_status(client: AsyncClient, task_id: int, status: str) -> dict[str, Any]:
     response = await client.patch(f"/tasks/{task_id}/status", json={"status": status})
+
+    assert response.status_code == 200
+
+    return response.json()
+
+
+async def put_task(client: AsyncClient, task_id: int, **overrides: object) -> Response:
+    return await client.put(f"/tasks/{task_id}", json=task_body(**{"status": "new", **overrides}))
+
+
+async def edit_task(client: AsyncClient, task_id: int, **overrides: object) -> dict[str, Any]:
+    response = await put_task(client, task_id, **overrides)
 
     assert response.status_code == 200
 
@@ -645,6 +658,553 @@ async def test_patch_that_waited_is_updated_later_than_the_write_it_waited_for(
     assert updated_on(task["checklist_items"][0]) > competing_updated_on
 
 
+async def test_put_edits_every_field_and_returns_the_full_task(client: AsyncClient) -> None:
+    items = [{"name": "Buy tickets", "is_checked": True}, {"name": "Pack"}, {"name": "Leave"}]
+    created = await create_task(client, checklist_items=items)
+    renamed_item, _, checked_item = created["checklist_items"]
+
+    response = await put_task(
+        client,
+        created["id"],
+        name="Plan the holiday",
+        description="Book everything for June",
+        status="in_progress",
+        checklist_items=[
+            {"name": "Book a hotel"},
+            {"id": checked_item["id"], "name": "Leave", "is_checked": True},
+            {"id": renamed_item["id"], "name": "Buy train tickets", "is_checked": False},
+            {"name": "Rent a car", "is_checked": True},
+        ],
+    )
+    task = response.json()
+    renamed, checked, first_added, second_added = task["checklist_items"]
+
+    assert response.status_code == 200
+    assert task == {
+        "id": created["id"],
+        "name": "Plan the holiday",
+        "description": "Book everything for June",
+        "status": "in_progress",
+        "inserted_on": created["inserted_on"],
+        "updated_on": task["updated_on"],
+        "checklist_items": [
+            {
+                **renamed_item,
+                "name": "Buy train tickets",
+                "is_checked": False,
+                "updated_on": renamed["updated_on"],
+            },
+            {**checked_item, "is_checked": True, "updated_on": checked["updated_on"]},
+            {
+                "id": first_added["id"],
+                "name": "Book a hotel",
+                "is_checked": False,
+                "inserted_on": first_added["inserted_on"],
+                "updated_on": first_added["updated_on"],
+            },
+            {
+                "id": second_added["id"],
+                "name": "Rent a car",
+                "is_checked": True,
+                "inserted_on": second_added["inserted_on"],
+                "updated_on": second_added["updated_on"],
+            },
+        ],
+    }
+    assert checked_item["id"] < first_added["id"] < second_added["id"]
+    assert await get_task(client, created["id"]) == task
+
+
+@pytest.mark.parametrize("target", STATUSES)
+@pytest.mark.parametrize("source", ["new", "in_progress"])
+async def test_put_accepts_any_status(client: AsyncClient, source: str, target: str) -> None:
+    created = await create_task(client, status=source)
+
+    task = await edit_task(client, created["id"], status=target)
+
+    assert task == {**created, "status": target, "updated_on": task["updated_on"]}
+    assert await get_task(client, created["id"]) == task
+
+
+async def test_put_to_deleted_saves_the_edit_and_deletes_the_task(client: AsyncClient) -> None:
+    items = [{"name": "Buy tickets", "is_checked": True}, {"name": "Pack"}]
+    created = await create_task(client, checklist_items=items)
+    _, kept_item = created["checklist_items"]
+
+    task = await edit_task(
+        client,
+        created["id"],
+        name="Plan the holiday",
+        status="deleted",
+        checklist_items=[{"id": kept_item["id"], "name": "Pack"}, {"name": "Leave"}],
+    )
+
+    await delete_task(client, created["id"])
+
+    assert task["name"] == "Plan the holiday"
+    assert task["status"] == "deleted"
+    assert [(item["name"], item["is_checked"]) for item in task["checklist_items"]] == [
+        ("Pack", False),
+        ("Leave", False),
+    ]
+    assert await get_task(client, created["id"]) == task
+    assert created["id"] not in task_ids(await list_tasks(client))
+
+
+async def test_put_trims_text(client: AsyncClient) -> None:
+    created = await create_task(client, checklist_items=item_bodies(1))
+    item_id = created["checklist_items"][0]["id"]
+
+    task = await edit_task(
+        client,
+        created["id"],
+        name="  Plan the holiday\t",
+        description="\n Book  nothing ",
+        checklist_items=[{"id": item_id, "name": "  Pack "}, {"name": "\tLeave\n"}],
+    )
+
+    assert task["name"] == "Plan the holiday"
+    assert task["description"] == "Book  nothing"
+    assert [item["name"] for item in task["checklist_items"]] == ["Pack", "Leave"]
+
+
+async def test_put_accepts_text_at_the_length_limits_after_trimming(client: AsyncClient) -> None:
+    name = "é" * 255
+    description = "é" * 1000
+    created = await create_task(client)
+
+    task = await edit_task(
+        client,
+        created["id"],
+        name=f"  {name}  ",
+        description=f"  {description}  ",
+        checklist_items=[{"name": f"  {name}  "}],
+    )
+
+    assert task["name"] == name
+    assert task["description"] == description
+    assert task["checklist_items"][0]["name"] == name
+
+
+async def test_put_rejects_missing_fields_and_changes_nothing(client: AsyncClient) -> None:
+    created = await create_task(client, checklist_items=item_bodies(1))
+    item_id = created["checklist_items"][0]["id"]
+
+    response = await client.put(
+        f"/tasks/{created['id']}", json={"checklist_items": [{"id": item_id}]}
+    )
+
+    assert_invalid_fields(response, "name", "description", "status", "checklist_items.0.name")
+    assert await get_task(client, created["id"]) == created
+
+
+@pytest.mark.parametrize(
+    ("overrides", "field"),
+    [
+        ({"name": " \t\n "}, "name"),
+        ({"name": None}, "name"),
+        ({"name": "null\0character"}, "name"),
+        ({"name": "a" * 256}, "name"),
+        ({"description": " \t\n "}, "description"),
+        ({"description": None}, "description"),
+        ({"description": "null\0character"}, "description"),
+        ({"description": "a" * 1001}, "description"),
+        ({"status": "archived"}, "status"),
+        ({"status": "NEW"}, "status"),
+        ({"status": None}, "status"),
+        ({"checklist_items": None}, "checklist_items"),
+        ({"checklist_items": item_bodies(21)}, "checklist_items"),
+        ({"checklist_items": [{"name": " "}]}, "checklist_items.0.name"),
+        ({"checklist_items": [{"name": "a" * 256}]}, "checklist_items.0.name"),
+        (
+            {"checklist_items": [{"name": "Pack", "is_checked": None}]},
+            "checklist_items.0.is_checked",
+        ),
+        ({"checklist_items": [{"id": "first", "name": "Pack"}]}, "checklist_items.0.id"),
+    ],
+)
+async def test_put_rejects_invalid_input_and_changes_nothing(
+    client: AsyncClient, overrides: dict[str, object], field: str
+) -> None:
+    created = await create_task(client, checklist_items=item_bodies(2))
+    valid_edit = {
+        "name": "Plan the holiday",
+        "description": "Book everything for June",
+        "status": "done",
+        "checklist_items": [{"name": "Replace every item"}],
+    }
+
+    response = await put_task(client, created["id"], **{**valid_edit, **overrides})
+
+    assert_invalid_fields(response, field)
+    assert await get_task(client, created["id"]) == created
+
+
+async def test_put_returns_404_problem_for_an_unknown_task(client: AsyncClient) -> None:
+    response = await put_task(client, UNKNOWN_TASK_ID)
+
+    assert_problem(response, 404)
+    assert response.json()["detail"] == f"Task not found: {UNKNOWN_TASK_ID}"
+
+
+async def test_put_rejects_an_invalid_id(client: AsyncClient) -> None:
+    response = await client.put("/tasks/abc", json=task_body(status="new"))
+
+    assert_invalid_fields(response, "task_id")
+
+
+async def test_put_without_checklist_items_leaves_the_checklist_unchanged(
+    client: AsyncClient,
+) -> None:
+    items = [{"name": "Buy tickets", "is_checked": True}, {"name": "Pack"}]
+    created = await create_task(client, checklist_items=items)
+
+    task = await edit_task(client, created["id"], name="Plan the holiday")
+
+    assert task == {**created, "name": "Plan the holiday", "updated_on": task["updated_on"]}
+
+
+async def test_put_with_an_empty_checklist_removes_every_item(client: AsyncClient) -> None:
+    created = await create_task(client, checklist_items=item_bodies(3))
+
+    task = await edit_task(client, created["id"], checklist_items=[])
+
+    assert task["checklist_items"] == []
+    assert await get_task(client, created["id"]) == task
+
+
+async def test_put_rejects_the_id_of_a_removed_item(client: AsyncClient) -> None:
+    created = await create_task(client, checklist_items=item_bodies(2))
+    removed_item, kept_item = [
+        {"id": item["id"], "name": item["name"]} for item in created["checklist_items"]
+    ]
+    edited = await edit_task(client, created["id"], checklist_items=[kept_item])
+
+    response = await put_task(client, created["id"], checklist_items=[kept_item, removed_item])
+
+    assert_invalid_fields(response, "checklist_items.1.id")
+    assert await get_task(client, created["id"]) == edited
+
+
+@pytest.mark.parametrize("is_checked", [True, False])
+async def test_put_keeps_is_checked_of_an_existing_item_when_left_out(
+    client: AsyncClient, is_checked: bool
+) -> None:
+    items = [{"name": "Pack", "is_checked": is_checked}]
+    created = await create_task(client, checklist_items=items)
+    item_id = created["checklist_items"][0]["id"]
+
+    task = await edit_task(
+        client, created["id"], checklist_items=[{"id": item_id, "name": "Pack the bags"}]
+    )
+    item = task["checklist_items"][0]
+
+    assert (item["id"], item["name"], item["is_checked"]) == (item_id, "Pack the bags", is_checked)
+
+
+async def test_put_adds_an_item_sent_with_a_null_id(client: AsyncClient) -> None:
+    created = await create_task(client, checklist_items=item_bodies(1))
+    kept_item = created["checklist_items"][0]
+
+    task = await edit_task(
+        client, created["id"], checklist_items=[kept_item, {"id": None, "name": "Pack"}]
+    )
+    first_item, added_item = task["checklist_items"]
+
+    assert first_item == kept_item
+    assert added_item["id"] > kept_item["id"]
+    assert (added_item["name"], added_item["is_checked"]) == ("Pack", False)
+
+
+async def test_put_rejects_item_ids_of_another_task_and_changes_neither_task(
+    client: AsyncClient,
+) -> None:
+    created = await create_task(client, checklist_items=item_bodies(2))
+    other_task = await create_task(client, checklist_items=item_bodies(1))
+    own_item_id = created["checklist_items"][0]["id"]
+    other_item_id = other_task["checklist_items"][0]["id"]
+
+    response = await put_task(
+        client,
+        created["id"],
+        name="Plan the holiday",
+        status="done",
+        checklist_items=[
+            {"name": "Leave"},
+            {"id": own_item_id, "name": "Renamed", "is_checked": True},
+            {"id": other_item_id, "name": "Belongs to another task"},
+            {"id": UNKNOWN_ITEM_ID, "name": "Does not exist"},
+        ],
+    )
+
+    assert_invalid_fields(response, "checklist_items.2.id", "checklist_items.3.id")
+    assert await get_task(client, created["id"]) == created
+    assert await get_task(client, other_task["id"]) == other_task
+
+
+async def test_put_rejects_a_repeated_item_id_and_changes_nothing(client: AsyncClient) -> None:
+    created = await create_task(client, checklist_items=item_bodies(2))
+    item_id = created["checklist_items"][0]["id"]
+
+    response = await put_task(
+        client,
+        created["id"],
+        name="Plan the holiday",
+        checklist_items=[
+            {"id": item_id, "name": "First"},
+            {"name": "Leave"},
+            {"id": item_id, "name": "Second"},
+        ],
+    )
+
+    assert_invalid_fields(response, "checklist_items.2.id")
+    assert response.json()["detail"] == "Validation failed"
+    assert await get_task(client, created["id"]) == created
+
+
+async def test_put_accepts_20_checklist_items(client: AsyncClient) -> None:
+    created = await create_task(client, checklist_items=item_bodies(20))
+    kept_items = [
+        {"id": item["id"], "name": item["name"]} for item in created["checklist_items"][10:]
+    ]
+    added_items = [{"name": f"Added step {number}"} for number in range(10)]
+
+    task = await edit_task(client, created["id"], checklist_items=[*added_items, *kept_items])
+
+    assert [item["name"] for item in task["checklist_items"]] == [
+        item["name"] for item in [*kept_items, *added_items]
+    ]
+    assert await get_task(client, created["id"]) == task
+
+
+async def test_put_changes_nothing_when_an_item_cannot_be_saved(
+    client: AsyncClient, unsaveable_item: dict[str, object]
+) -> None:
+    created = await create_task(client, checklist_items=item_bodies(2))
+    renamed_item = {"id": created["checklist_items"][0]["id"], "name": "Renamed"}
+
+    response = await put_task(
+        client,
+        created["id"],
+        name="Plan the holiday",
+        status="done",
+        checklist_items=[renamed_item, {"name": "Leave"}, unsaveable_item],
+    )
+
+    assert_problem(response, 500)
+    assert await get_task(client, created["id"]) == created
+
+
+async def test_put_to_done_checks_every_item_after_the_checklist_changes(
+    client: AsyncClient,
+) -> None:
+    items = [{"name": "Buy tickets", "is_checked": True}, {"name": "Pack"}, {"name": "Leave"}]
+    created = await create_task(client, checklist_items=items)
+    checked_item, unchecked_item, _ = created["checklist_items"]
+
+    task = await edit_task(
+        client,
+        created["id"],
+        status="done",
+        checklist_items=[
+            {"id": checked_item["id"], "name": "Buy tickets", "is_checked": False},
+            {"id": unchecked_item["id"], "name": "Pack"},
+            {"name": "Book a hotel", "is_checked": False},
+        ],
+    )
+
+    assert task["status"] == "done"
+    assert [(item["name"], item["is_checked"]) for item in task["checklist_items"]] == [
+        ("Buy tickets", True),
+        ("Pack", True),
+        ("Book a hotel", True),
+    ]
+    assert task["checklist_items"][0] == checked_item
+    assert await get_task(client, created["id"]) == task
+
+
+async def test_put_to_done_without_checklist_items_checks_every_item(client: AsyncClient) -> None:
+    created = await create_task(client, checklist_items=item_bodies(2))
+
+    task = await edit_task(client, created["id"], status="done")
+
+    assert [item["is_checked"] for item in task["checklist_items"]] == [True, True]
+
+
+async def test_put_that_checks_every_item_keeps_the_status(client: AsyncClient) -> None:
+    created = await create_task(client, checklist_items=item_bodies(2))
+    checked_items = [
+        {"id": item["id"], "name": item["name"], "is_checked": True}
+        for item in created["checklist_items"]
+    ]
+
+    task = await edit_task(client, created["id"], checklist_items=checked_items)
+
+    assert [item["is_checked"] for item in task["checklist_items"]] == [True, True]
+    assert task["status"] == "new"
+
+
+@pytest.mark.parametrize("target", STATUSES)
+@pytest.mark.parametrize("locked_status", ["done", "deleted"])
+async def test_put_on_a_locked_task_returns_409_and_changes_nothing(
+    client: AsyncClient, locked_status: str, target: str
+) -> None:
+    created = await create_task(client, checklist_items=item_bodies(2))
+    locked = await change_status(client, created["id"], locked_status)
+
+    response = await put_task(
+        client,
+        created["id"],
+        name="Plan the holiday",
+        status=target,
+        checklist_items=[{"name": "Replace every item"}],
+    )
+
+    assert_problem(response, 409)
+    assert f"is {locked_status}" in response.json()["detail"]
+    assert await get_task(client, created["id"]) == locked
+
+
+@pytest.mark.parametrize("locked_status", ["done", "deleted"])
+async def test_put_without_a_real_change_on_a_locked_task_returns_409(
+    client: AsyncClient, locked_status: str
+) -> None:
+    created = await create_task(client, checklist_items=item_bodies(2))
+    locked = await change_status(client, created["id"], locked_status)
+
+    response = await client.put(f"/tasks/{created['id']}", json=locked)
+
+    assert_problem(response, 409)
+    assert await get_task(client, created["id"]) == locked
+
+
+async def test_put_with_an_unknown_item_id_on_a_locked_task_returns_409(
+    client: AsyncClient,
+) -> None:
+    locked = await create_task(client, status="done")
+
+    response = await put_task(
+        client, locked["id"], checklist_items=[{"id": UNKNOWN_ITEM_ID, "name": "Pack"}]
+    )
+
+    assert_problem(response, 409)
+
+
+@pytest.mark.parametrize("reopened_status", ["new", "in_progress"])
+@pytest.mark.parametrize("locked_status", ["done", "deleted"])
+async def test_put_works_after_a_locked_task_is_reopened(
+    client: AsyncClient, locked_status: str, reopened_status: str
+) -> None:
+    created = await create_task(client, checklist_items=item_bodies(1))
+
+    await change_status(client, created["id"], locked_status)
+    await change_status(client, created["id"], reopened_status)
+
+    task = await edit_task(client, created["id"], name="Plan the holiday", checklist_items=[])
+
+    assert task["name"] == "Plan the holiday"
+    assert task["checklist_items"] == []
+
+
+async def test_put_without_a_real_change_updates_only_the_task(client: AsyncClient) -> None:
+    items = [{"name": "Buy tickets", "is_checked": True}, {"name": "Pack"}]
+    created = await create_task(client, checklist_items=items)
+
+    response = await client.put(f"/tasks/{created['id']}", json=created)
+    task = response.json()
+
+    assert response.status_code == 200
+    assert task == {**created, "updated_on": task["updated_on"]}
+    assert updated_on(task) > updated_on(created)
+    assert await get_task(client, created["id"]) == task
+
+
+async def test_put_updates_the_time_of_the_task_and_of_the_changed_items_only(
+    client: AsyncClient,
+) -> None:
+    created = await create_task(client, checklist_items=item_bodies(5))
+    resent, resent_without_is_checked, renamed, checked, _ = created["checklist_items"]
+
+    task = await edit_task(
+        client,
+        created["id"],
+        checklist_items=[
+            {"id": resent["id"], "name": resent["name"], "is_checked": False},
+            {"id": resent_without_is_checked["id"], "name": resent_without_is_checked["name"]},
+            {"id": renamed["id"], "name": "Renamed"},
+            {"id": checked["id"], "name": checked["name"], "is_checked": True},
+        ],
+    )
+    *unchanged_items, renamed_after, checked_after = task["checklist_items"]
+
+    assert updated_on(task) > updated_on(created)
+    assert unchanged_items == [resent, resent_without_is_checked]
+    assert updated_on(renamed_after) > updated_on(renamed)
+    assert updated_on(checked_after) > updated_on(checked)
+
+
+@pytest.mark.parametrize("added_items", [[], item_bodies(1)], ids=["removed", "added"])
+async def test_put_that_only_adds_or_removes_items_updates_the_task_and_no_kept_item(
+    client: AsyncClient, added_items: list[dict[str, object]]
+) -> None:
+    created = await create_task(client, checklist_items=item_bodies(2))
+    kept_items = created["checklist_items"] if added_items else created["checklist_items"][:1]
+
+    task = await edit_task(client, created["id"], checklist_items=[*kept_items, *added_items])
+
+    assert updated_on(task) > updated_on(created)
+    assert len(task["checklist_items"]) == len(kept_items) + len(added_items)
+    assert task["checklist_items"][: len(kept_items)] == kept_items
+
+
+async def test_put_waiting_for_a_patch_to_done_returns_409_and_changes_nothing(
+    client: AsyncClient, competing_connection: AsyncConnection
+) -> None:
+    created = await create_task(client, checklist_items=item_bodies(2))
+
+    async with asyncio.TaskGroup() as requests:
+        await hold_task(competing_connection, created["id"])
+        patch = requests.create_task(change_status(client, created["id"], "done"))
+
+        await wait_for_blocked_writes(competing_connection, 1)
+        put = requests.create_task(
+            put_task(client, created["id"], name="Plan the holiday", checklist_items=[])
+        )
+
+        await wait_for_blocked_writes(competing_connection, 2)
+        await competing_connection.rollback()
+
+    assert_problem(put.result(), 409)
+    assert await get_task(client, created["id"]) == patch.result()
+
+
+async def test_competing_puts_are_applied_one_after_another_and_the_last_one_wins(
+    client: AsyncClient, competing_connection: AsyncConnection
+) -> None:
+    created = await create_task(client, checklist_items=item_bodies(2))
+
+    async with asyncio.TaskGroup() as requests:
+        await hold_task(competing_connection, created["id"])
+        first_put = requests.create_task(
+            edit_task(client, created["id"], name="First", checklist_items=item_bodies(20))
+        )
+
+        await wait_for_blocked_writes(competing_connection, 1)
+        last_put = requests.create_task(
+            edit_task(client, created["id"], name="Last", checklist_items=[{"name": "Leave"}])
+        )
+
+        await wait_for_blocked_writes(competing_connection, 2)
+        await competing_connection.rollback()
+
+    task = await get_task(client, created["id"])
+
+    assert task == last_put.result()
+    assert task["name"] == "Last"
+    assert [item["name"] for item in task["checklist_items"]] == ["Leave"]
+    assert updated_on(task) > updated_on(first_put.result())
+
+
 @pytest.mark.usefixtures("no_other_tasks")
 async def test_list_returns_a_page_of_tasks_without_checklist_items(client: AsyncClient) -> None:
     created = await create_task(client, checklist_items=item_bodies(2))
@@ -836,6 +1396,7 @@ async def test_openapi_describes_the_task_problem_responses(client: AsyncClient)
     list_responses = paths["/tasks"]["get"]["responses"]
     task_responses = [
         paths["/tasks/{task_id}"]["get"]["responses"],
+        paths["/tasks/{task_id}"]["put"]["responses"],
         paths["/tasks/{task_id}"]["delete"]["responses"],
         paths["/tasks/{task_id}/status"]["patch"]["responses"],
     ]
@@ -843,6 +1404,7 @@ async def test_openapi_describes_the_task_problem_responses(client: AsyncClient)
     for problem in (
         create_responses["422"],
         list_responses["422"],
+        paths["/tasks/{task_id}"]["put"]["responses"]["409"],
         *(responses[status] for responses in task_responses for status in ("404", "422")),
     ):
         assert list(problem["content"]) == ["application/problem+json"]
@@ -872,3 +1434,13 @@ async def test_openapi_describes_the_errors_list_of_validation_problems(
 
     assert not_found_schema["required"] == ["type", "title", "status", "detail"]
     assert "errors" not in not_found_schema["properties"]
+
+
+async def test_openapi_publishes_no_is_checked_default_for_an_edited_item(
+    client: AsyncClient,
+) -> None:
+    schemas = (await client.get("/openapi.json")).json()["components"]["schemas"]
+    item_schema = schemas["UpdateChecklistItemRequest"]
+
+    assert "default" not in item_schema["properties"]["is_checked"]
+    assert "is_checked" not in item_schema["required"]
