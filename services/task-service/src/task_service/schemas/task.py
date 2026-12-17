@@ -50,6 +50,10 @@ class CreateTaskRequest(Schema):
     )
 
 
+class ChangeTaskStatusRequest(Schema):
+    status: TaskStatus
+
+
 class ChecklistItemResponse(EntitySchema):
     is_checked: bool
 

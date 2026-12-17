@@ -27,9 +27,12 @@ class BaseEntity(Base):
         DateTime(timezone=True), server_default=func.now()
     )
     updated_on: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.clock_timestamp()
     )
 
     @declared_attr.directive
     def __mapper_args__(cls) -> dict[str, Any]:
         return {"eager_defaults": True}
+
+    def mark_updated(self) -> None:
+        self.updated_on = func.clock_timestamp()

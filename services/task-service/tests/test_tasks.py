@@ -1,3 +1,4 @@
+import asyncio
 from collections.abc import AsyncIterator, Iterator
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -5,10 +6,12 @@ from typing import Any
 import pytest
 from httpx import AsyncClient, Response
 from sqlalchemy import Engine, event, text
-from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.ext.asyncio import AsyncConnection, create_async_engine
 
 UNSAVEABLE_ITEM_NAME = "This item cannot be saved"
 UNKNOWN_TASK_ID = 2**63 - 1
+STATUSES = ["new", "in_progress", "done", "deleted"]
+LOCK_WAIT_TIMEOUT_SECONDS = 10
 
 
 def task_body(**overrides: object) -> dict[str, object]:
@@ -25,6 +28,47 @@ async def create_task(client: AsyncClient, **overrides: object) -> dict[str, Any
     assert response.status_code == 201
 
     return response.json()
+
+
+async def get_task(client: AsyncClient, task_id: int) -> dict[str, Any]:
+    response = await client.get(f"/tasks/{task_id}")
+
+    assert response.status_code == 200
+
+    return response.json()
+
+
+async def change_status(client: AsyncClient, task_id: int, status: str) -> dict[str, Any]:
+    response = await client.patch(f"/tasks/{task_id}/status", json={"status": status})
+
+    assert response.status_code == 200
+
+    return response.json()
+
+
+async def delete_task(client: AsyncClient, task_id: int) -> None:
+    response = await client.delete(f"/tasks/{task_id}")
+
+    assert response.status_code == 204
+    assert response.content == b""
+
+
+def updated_on(entity: dict[str, Any]) -> datetime:
+    return datetime.fromisoformat(entity["updated_on"])
+
+
+async def hold_task(connection: AsyncConnection, task_id: int) -> None:
+    await connection.execute(
+        text("SELECT id FROM tasks WHERE id = :task_id FOR UPDATE"), {"task_id": task_id}
+    )
+
+
+async def wait_for_blocked_writes(connection: AsyncConnection, count: int) -> None:
+    blocked_writes = text("SELECT count(*) FROM pg_locks WHERE NOT granted")
+
+    async with asyncio.timeout(LOCK_WAIT_TIMEOUT_SECONDS):
+        while await connection.scalar(blocked_writes) != count:
+            await connection.execute(text("SELECT pg_sleep(0.01)"))
 
 
 def assert_problem(response: Response, status: int) -> None:
@@ -59,6 +103,16 @@ async def unsaveable_item(database_url: str) -> AsyncIterator[dict[str, object]]
 
     async with engine.begin() as connection:
         await connection.execute(text("ALTER TABLE checklist_items DROP CONSTRAINT reject_item"))
+
+    await engine.dispose()
+
+
+@pytest.fixture
+async def competing_connection(database_url: str) -> AsyncIterator[AsyncConnection]:
+    engine = create_async_engine(database_url)
+
+    async with engine.connect() as connection:
+        yield connection
 
     await engine.dispose()
 
@@ -302,6 +356,7 @@ async def test_get_returns_the_created_task_with_items_ordered_by_id(client: Asy
 
 async def test_get_returns_only_the_items_of_the_task(client: AsyncClient) -> None:
     task = await create_task(client, checklist_items=[{"name": "Pack"}])
+
     await create_task(client, checklist_items=[{"name": "Belongs to another task"}])
 
     response = await client.get(f"/tasks/{task['id']}")
@@ -339,12 +394,251 @@ async def test_get_rejects_an_invalid_id(client: AsyncClient, task_id: str) -> N
     assert_invalid_fields(response, "task_id")
 
 
+@pytest.mark.parametrize("target", STATUSES)
+@pytest.mark.parametrize("source", STATUSES)
+async def test_patch_moves_a_task_from_any_status_to_any_status(
+    client: AsyncClient, source: str, target: str
+) -> None:
+    items = [{"name": "Buy tickets", "is_checked": True}, {"name": "Pack"}]
+    created = await create_task(client, checklist_items=items)
+    moved = await change_status(client, created["id"], source)
+
+    response = await client.patch(f"/tasks/{created['id']}/status", json={"status": target})
+    task = response.json()
+    is_every_item_checked = "done" in (source, target)
+
+    assert response.status_code == 200
+    assert task == {
+        **moved,
+        "status": target,
+        "updated_on": task["updated_on"],
+        "checklist_items": task["checklist_items"],
+    }
+    assert [item["is_checked"] for item in task["checklist_items"]] == [True, is_every_item_checked]
+    assert updated_on(task) > updated_on(moved) > updated_on(created)
+    assert await get_task(client, created["id"]) == task
+
+
+async def test_patch_to_done_updates_only_the_items_it_checks(client: AsyncClient) -> None:
+    items = [{"name": "Buy tickets", "is_checked": True}, {"name": "Pack"}, {"name": "Leave"}]
+    created = await create_task(client, checklist_items=items)
+    checked_item, *unchecked_items = created["checklist_items"]
+
+    task = await change_status(client, created["id"], "done")
+    kept_item, *changed_items = task["checklist_items"]
+
+    assert kept_item == checked_item
+
+    for before, after in zip(unchecked_items, changed_items, strict=True):
+        assert after == {**before, "is_checked": True, "updated_on": after["updated_on"]}
+        assert updated_on(after) > updated_on(before)
+
+
+@pytest.mark.parametrize("status", ["new", "in_progress", "deleted"])
+async def test_patch_to_another_status_leaves_the_items_as_they_are(
+    client: AsyncClient, status: str
+) -> None:
+    items = [{"name": "Buy tickets", "is_checked": True}, {"name": "Pack"}]
+    created = await create_task(client, checklist_items=items)
+
+    task = await change_status(client, created["id"], status)
+
+    assert task["checklist_items"] == created["checklist_items"]
+
+
+async def test_reopened_done_task_keeps_its_items_checked(client: AsyncClient) -> None:
+    created = await create_task(client, checklist_items=item_bodies(2))
+    done = await change_status(client, created["id"], "done")
+
+    reopened = await change_status(client, created["id"], "in_progress")
+
+    assert [item["is_checked"] for item in reopened["checklist_items"]] == [True, True]
+    assert reopened["checklist_items"] == done["checklist_items"]
+
+
+async def test_patch_changes_only_the_requested_task(client: AsyncClient) -> None:
+    task = await create_task(client, checklist_items=item_bodies(1))
+    other_task = await create_task(client, checklist_items=item_bodies(1))
+
+    await change_status(client, task["id"], "done")
+
+    assert await get_task(client, other_task["id"]) == other_task
+
+
+async def test_patch_changes_no_field_other_than_the_status(client: AsyncClient) -> None:
+    created = await create_task(client, checklist_items=item_bodies(1))
+    body = task_body(
+        name="Another name",
+        description="Another description",
+        status="in_progress",
+        checklist_items=[],
+    )
+
+    response = await client.patch(f"/tasks/{created['id']}/status", json=body)
+    task = response.json()
+
+    assert response.status_code == 200
+    assert task == {**created, "status": "in_progress", "updated_on": task["updated_on"]}
+
+
+@pytest.mark.parametrize(
+    "body",
+    [{"status": "archived"}, {"status": "NEW"}, {"status": ""}, {"status": None}, {}],
+    ids=["unknown", "uppercase", "empty", "null", "left-out"],
+)
+async def test_patch_rejects_an_invalid_status_and_changes_nothing(
+    client: AsyncClient, body: dict[str, object]
+) -> None:
+    created = await create_task(client)
+
+    response = await client.patch(f"/tasks/{created['id']}/status", json=body)
+
+    assert_invalid_fields(response, "status")
+    assert await get_task(client, created["id"]) == created
+
+
+async def test_patch_returns_404_problem_for_an_unknown_task(client: AsyncClient) -> None:
+    response = await client.patch(f"/tasks/{UNKNOWN_TASK_ID}/status", json={"status": "done"})
+
+    assert_problem(response, 404)
+    assert response.json()["detail"] == f"Task not found: {UNKNOWN_TASK_ID}"
+
+
+async def test_patch_rejects_an_invalid_id(client: AsyncClient) -> None:
+    response = await client.patch("/tasks/abc/status", json={"status": "done"})
+
+    assert_invalid_fields(response, "task_id")
+
+
+@pytest.mark.parametrize("status", ["new", "in_progress", "done"])
+async def test_deleted_task_can_be_fetched_with_its_items_as_they_were(
+    client: AsyncClient, status: str
+) -> None:
+    items = [{"name": "Buy tickets", "is_checked": True}, {"name": "Pack"}]
+    created = await create_task(client, status=status, checklist_items=items)
+
+    await delete_task(client, created["id"])
+    task = await get_task(client, created["id"])
+
+    assert task == {**created, "status": "deleted", "updated_on": task["updated_on"]}
+    assert updated_on(task) > updated_on(created)
+
+
+async def test_delete_of_a_deleted_task_changes_nothing(client: AsyncClient) -> None:
+    created = await create_task(client, checklist_items=item_bodies(1))
+
+    await delete_task(client, created["id"])
+    deleted = await get_task(client, created["id"])
+
+    await delete_task(client, created["id"])
+
+    assert await get_task(client, created["id"]) == deleted
+
+
+async def test_delete_returns_404_problem_for_an_unknown_task(client: AsyncClient) -> None:
+    response = await client.delete(f"/tasks/{UNKNOWN_TASK_ID}")
+
+    assert_problem(response, 404)
+    assert response.json()["detail"] == f"Task not found: {UNKNOWN_TASK_ID}"
+
+
+async def test_delete_rejects_an_invalid_id(client: AsyncClient) -> None:
+    response = await client.delete("/tasks/abc")
+
+    assert_invalid_fields(response, "task_id")
+
+
+@pytest.mark.parametrize("status", ["new", "in_progress"])
+async def test_deleted_task_can_be_restored_with_its_checklist_progress(
+    client: AsyncClient, status: str
+) -> None:
+    items = [{"name": "Buy tickets", "is_checked": True}, {"name": "Pack"}]
+    created = await create_task(client, checklist_items=items)
+
+    await delete_task(client, created["id"])
+
+    restored = await change_status(client, created["id"], status)
+
+    assert restored == {**created, "status": status, "updated_on": restored["updated_on"]}
+
+
+async def test_delete_waiting_for_a_patch_to_deleted_changes_nothing(
+    client: AsyncClient, competing_connection: AsyncConnection
+) -> None:
+    created = await create_task(client)
+
+    async with asyncio.TaskGroup() as requests:
+        await hold_task(competing_connection, created["id"])
+        patch = requests.create_task(change_status(client, created["id"], "deleted"))
+
+        await wait_for_blocked_writes(competing_connection, 1)
+        requests.create_task(delete_task(client, created["id"]))
+        await wait_for_blocked_writes(competing_connection, 2)
+        await competing_connection.rollback()
+
+    assert await get_task(client, created["id"]) == patch.result()
+
+
+async def test_competing_patches_to_done_check_each_item_once(
+    client: AsyncClient, competing_connection: AsyncConnection
+) -> None:
+    created = await create_task(client, checklist_items=item_bodies(3))
+
+    async with asyncio.TaskGroup() as requests:
+        await hold_task(competing_connection, created["id"])
+        patches = [
+            requests.create_task(change_status(client, created["id"], "done")) for _ in range(5)
+        ]
+
+        await wait_for_blocked_writes(competing_connection, len(patches))
+        await competing_connection.rollback()
+
+    tasks = sorted((patch.result() for patch in patches), key=updated_on)
+
+    assert len({task["updated_on"] for task in tasks}) == len(patches)
+    assert all(task["checklist_items"] == tasks[0]["checklist_items"] for task in tasks)
+    assert await get_task(client, created["id"]) == tasks[-1]
+
+
+async def test_patch_that_waited_is_updated_later_than_the_write_it_waited_for(
+    client: AsyncClient, competing_connection: AsyncConnection
+) -> None:
+    created = await create_task(client, checklist_items=item_bodies(1))
+    competing_write = text(
+        "UPDATE tasks SET updated_on = clock_timestamp() WHERE id = :task_id RETURNING updated_on"
+    )
+
+    async with asyncio.TaskGroup() as requests:
+        await hold_task(competing_connection, created["id"])
+        patch = requests.create_task(change_status(client, created["id"], "done"))
+
+        await wait_for_blocked_writes(competing_connection, 1)
+        competing_updated_on = await competing_connection.scalar(
+            competing_write, {"task_id": created["id"]}
+        )
+
+        await competing_connection.commit()
+
+    task = patch.result()
+
+    assert competing_updated_on is not None
+    assert updated_on(task) > competing_updated_on
+    assert updated_on(task["checklist_items"][0]) > competing_updated_on
+
+
 async def test_openapi_describes_the_task_problem_responses(client: AsyncClient) -> None:
     paths = (await client.get("/openapi.json")).json()["paths"]
     create_responses = paths["/tasks"]["post"]["responses"]
-    get_responses = paths["/tasks/{task_id}"]["get"]["responses"]
+    task_responses = [
+        paths["/tasks/{task_id}"]["get"]["responses"],
+        paths["/tasks/{task_id}"]["delete"]["responses"],
+        paths["/tasks/{task_id}/status"]["patch"]["responses"],
+    ]
 
-    for problem in (create_responses["422"], get_responses["404"], get_responses["422"]):
+    for problem in (
+        create_responses["422"],
+        *(responses[status] for responses in task_responses for status in ("404", "422")),
+    ):
         assert list(problem["content"]) == ["application/problem+json"]
 
 

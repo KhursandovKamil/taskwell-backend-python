@@ -14,5 +14,11 @@ class TaskRepository:
 
         return task
 
-    async def get(self, task_id: int) -> Task | None:
-        return await self._session.get(Task, task_id, options=[selectinload(Task.checklist_items)])
+    async def get(self, task_id: int, *, for_update: bool = False) -> Task | None:
+        return await self._session.get(
+            Task,
+            task_id,
+            options=[selectinload(Task.checklist_items)],
+            with_for_update=for_update,
+            populate_existing=for_update,
+        )
